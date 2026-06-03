@@ -1,0 +1,172 @@
+# ============================================================================
+# Production Docker Compose for HELPDESK.AI
+# ============================================================================
+# Optimized multi-stage deployment with all required services
+#
+# Usage:
+#   Start:   docker compose -f docker-compose.production.yml up -d
+#   Stop:    docker compose -f docker-compose.production.yml down
+#   Logs:    docker compose -f docker-compose.production.yml logs -f
+#   Rebuild: docker compose -f docker-compose.production.yml up -d --build
+#
+# Environment variables (create .env file):
+#   SUPABASE_URL=https://your-project.supabase.co
+#   SUPABASE_SERVICE_KEY=your-service-key
+#   GEMINI_API_KEY=your-gemini-api-key
+#   REDIS_URL=redis://redis:6379/0
+#   TICKET_ENCRYPTION_KEY=your-encryption-key
+# ============================================================================
+
+version: "3.9"
+
+services:
+  # -------------------------------------------------------------------------
+  # Backend API (multi-stage build)
+  # -------------------------------------------------------------------------
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.multi-stage
+      target: production
+      args:
+        PYTHON_VERSION: "3.11"
+        APP_ENV: production
+    image: helpdesk-ai-backend:production
+    container_name: helpdesk_backend_prod
+    restart: unless-stopped
+    ports:
+      - "7860:7860"
+    environment:
+      # Application settings
+      - APP_ENV=production
+      - PYTHONPATH=/app
+      - PYTHONUNBUFFERED=1
+      - ALLOW_DEGRADED_STARTUP=1
+      
+      # Supabase configuration
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_SERVICE_KEY=${SUPABASE_SERVICE_KEY}
+      
+      # AI/ML configuration
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - SENTENCE_TRANSFORMER_MODEL_PATH=/app/backend/models/sentence-transformer
+      
+      # Redis configuration
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+      
+      # Security
+      - TICKET_ENCRYPTION_KEY=${TICKET_ENCRYPTION_KEY}
+      - METRICS_TOKEN=${METRICS_TOKEN:-}
+      - METRICS_ALLOWED_IPS=${METRICS_ALLOWED_IPS:-127.0.0.1,10.0.0.0/8}
+      
+      # Rate limiting
+      - RATE_LIMIT_AI=${RATE_LIMIT_AI:-10/minute}
+      - RATE_LIMIT_AUTH=${RATE_LIMIT_AUTH:-5/minute}
+      
+      # Webhook integrations
+      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL:-}
+      - TEAMS_WEBHOOK_URL=${TEAMS_WEBHOOK_URL:-}
+      
+      # CORS (comma-separated origins)
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-https://helpdeskaiv1.vercel.app}
+    volumes:
+      # Persistent volumes for data and models
+      - model_cache:/app/backend/models
+      - ticket_data:/app/backend/data
+      - app_logs:/app/logs
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7860/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 180s  # Generous start period for ML model loading
+    networks:
+      - helpdesk_network
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+          cpus: "2.0"
+        reservations:
+          memory: 2G
+          cpus: "1.0"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # -------------------------------------------------------------------------
+  # Redis Cache
+  # -------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: helpdesk_redis_prod
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: >
+      redis-server
+      --save 60 1
+      --loglevel warning
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - redis_data:/data
+    networks:
+      - helpdesk_network
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "0.5"
+
+  # -------------------------------------------------------------------------
+  # Redis Commander (optional Redis GUI)
+  # -------------------------------------------------------------------------
+  redis-gui:
+    image: rediscommander/redis-commander:latest
+    container_name: helpdesk_redis_gui
+    restart: unless-stopped
+    ports:
+      - "8081:8081"
+    environment:
+      - REDIS_HOSTS=local:redis:6379
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - helpdesk_network
+    profiles:
+      - tools  # Only start with: docker compose --profile tools up
+
+# ============================================================================
+# Volumes
+# ============================================================================
+volumes:
+  model_cache:
+    driver: local
+  ticket_data:
+    driver: local
+  app_logs:
+    driver: local
+  redis_data:
+    driver: local
+
+# ============================================================================
+# Networks
+# ============================================================================
+networks:
+  helpdesk_network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16

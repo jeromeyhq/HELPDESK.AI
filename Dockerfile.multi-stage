@@ -1,64 +1,170 @@
-# Multi-stage Dockerfile for HelpDesk.ai Backend
-# Stage 1: Build stage - install dependencies
-FROM python:3.10-slim as builder
+# ============================================================================
+# Multi-stage Dockerfile for HELPDESK.AI Backend
+# ============================================================================
+# Optimized for production deployment with minimal image size and fast builds
+#
+# Build stages:
+#   1. base-deps: System dependencies (cached layer)
+#   2. python-deps: Python virtual environment (cached layer)
+#   3. production: Final runtime image (minimal size)
+#
+# Usage:
+#   Build: docker build -t helpdesk-ai:latest --target production .
+#   Run:   docker run -p 7860:7860 helpdesk-ai:latest
+#
+# Build arguments:
+#   PYTHON_VERSION: Python version (default: 3.11)
+#   APP_ENV: Environment (default: production)
+# ============================================================================
 
-WORKDIR /app
+# ---------------------------------------------------------------------------
+# Stage 1: Base system dependencies (cached for fast rebuilds)
+# ---------------------------------------------------------------------------
+ARG PYTHON_VERSION=3.11
+FROM python:${PYTHON_VERSION}-slim AS base-deps
 
-# Install system dependencies required for building Python packages
-RUN apt-get update && apt-get install -y \
+LABEL maintainer="HelpDesk.ai <admin@helpdeskaiv1.vercel.app>"
+LABEL description="HELPDESK.AI Backend - AI-powered ticket analysis and routing"
+
+# Install system dependencies in a single layer
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    # Build tools
     build-essential \
-    && rm -rf /var/lib/apt/lists/*
+    gcc \
+    g++ \
+    # Runtime libraries
+    libgomp1 \
+    libgl1 \
+    libglib2.0-0 \
+    # Utilities
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get clean
 
-# Copy requirements file
-COPY backend/requirements.txt .
+# ---------------------------------------------------------------------------
+# Stage 2: Python dependencies (separate layer for cache optimization)
+# ---------------------------------------------------------------------------
+FROM base-deps AS python-deps
 
-# Create virtual environment and install dependencies
+WORKDIR /build
+
+# Copy only requirements file for better caching
+COPY backend/requirements.txt ./requirements.txt
+
+# Create virtual environment
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
-# Install Python dependencies
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+# Upgrade pip and install dependencies
+# Split into multiple RUN commands for better cache utilization
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel
 
-# Stage 2: Production stage - minimal runtime image
-FROM python:3.10-slim as production
+# Install heavy ML dependencies first (rarely change)
+RUN pip install --no-cache-dir \
+    torch==2.1.0 \
+    sentence-transformers==2.2.2 \
+    transformers==4.35.0
 
-LABEL version="2.0.0" rebuild_trigger="2026-05-31" maintainer="HelpDesk.ai"
+# Install FastAPI and web framework
+RUN pip install --no-cache-dir \
+    fastapi==0.104.1 \
+    uvicorn[standard]==0.24.0 \
+    python-multipart==0.0.6
 
-# Install only runtime system dependencies
-RUN apt-get update && apt-get install -y \
+# Install remaining dependencies
+RUN pip install --no-cache-dir -r requirements.txt
+
+# ---------------------------------------------------------------------------
+# Stage 3: Production runtime (minimal image)
+# ---------------------------------------------------------------------------
+FROM python:${PYTHON_VERSION}-slim AS production
+
+# Labels for image metadata
+LABEL version="3.0.0"
+LABEL stage="production"
+LABEL rebuild_trigger="2026-06-03"
+
+# Install only runtime dependencies (no build tools)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgomp1 \
     libgl1 \
     libglib2.0-0 \
-    && rm -rf /var/lib/apt/lists/*
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get clean
 
 # Create non-root user for security
-RUN groupadd -r helpdesk && useradd -r -g helpdesk -d /app -s /sbin/nologin helpdesk
+RUN groupadd -r helpdesk && \
+    useradd -r -g helpdesk -d /app -s /sbin/nologin helpdesk
 
 WORKDIR /app
 
-# Copy virtual environment from builder stage
-COPY --from=builder /opt/venv /opt/venv
+# Copy virtual environment from python-deps stage
+COPY --from=python-deps /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 # Copy application code
 COPY backend /app/backend
+COPY .env.example /app/.env.example 2>/dev/null || true
 
-# Set Python path
+# Set Python path and environment
 ENV PYTHONPATH=/app
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
 
-# Create directory for logs and temporary files
-RUN mkdir -p /app/logs /app/tmp && \
+# Application environment (can be overridden at runtime)
+ARG APP_ENV=production
+ENV APP_ENV=${APP_ENV}
+
+# Allow degraded startup for environments without all ML models
+ENV ALLOW_DEGRADED_STARTUP=1
+
+# Create directories for logs, data, and models
+RUN mkdir -p /app/logs /app/backend/data /app/backend/models && \
     chown -R helpdesk:helpdesk /app
 
 # Switch to non-root user
 USER helpdesk
 
-# Expose port 7860 (Hugging Face Spaces default)
+# Expose application port
 EXPOSE 7860
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
-    CMD ["python", "backend/healthcheck.py"]
+# Health check with generous start period for model loading
+HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:7860/health')" || exit 1
 
-# Run the FastAPI server via Uvicorn
-CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "7860"]
+# Run the FastAPI application
+CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "7860", "--workers", "1"]
+
+# ---------------------------------------------------------------------------
+# Stage 4: Development (optional, for local development)
+# ---------------------------------------------------------------------------
+FROM python-deps AS development
+
+LABEL stage="development"
+
+WORKDIR /app
+
+# Install development dependencies
+RUN pip install --no-cache-dir \
+    pytest==7.4.3 \
+    pytest-asyncio==0.21.1 \
+    pytest-cov==4.1.0 \
+    black==23.11.0 \
+    ruff==0.1.6 \
+    mypy==1.7.1
+
+# Copy application code
+COPY backend /app/backend
+
+ENV PYTHONPATH=/app
+ENV APP_ENV=development
+
+# Create directories
+RUN mkdir -p /app/logs /app/backend/data /app/backend/models
+
+# Expose port
+EXPOSE 7860
+
+# Run tests by default in development
+CMD ["pytest", "backend/tests", "-v", "--cov=backend"]
